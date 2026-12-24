@@ -1,113 +1,110 @@
 //! Custom data types for RWA token compliance and governance
 
-use soroban_sdk::{contracttype, contractclient, Address, String, Vec, Symbol, Val, Env};
+use soroban_sdk::{contractclient, contracttype, Address, Env, Vec};
 
 // ============ IDENTITY INTERFACE (CROSS-CONTRACT) ============
 
-/// Interface for external Identity SBT contracts
-/// Ready for ZK-Identity providers like Anon Aadhaar
+/// The one function the token needs from an identity contract.
+/// `contracts/identity-sbt` implements it.
 #[contractclient(name = "IdentityClient")]
 pub trait IdentityTrait {
-    /// Check if user has a valid Soulbound Token (SBT)
+    /// Does this wallet hold an identity token that has not been revoked?
     fn has_sbt(env: Env, user: Address) -> bool;
 }
 
 // ============ JURISDICTION & INVESTOR STATUS ============
 
-/// Supported jurisdictions for multi-regulatory compliance
+/// Labels a governor can put on a record. The contract compares labels; it does
+/// not know any country's law.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Jurisdiction {
-    US,    // USA (Reg D/S) - Priority 1: Largest market, accredited investor framework
-    SG,    // Singapore (VCC) - Priority 2: Crypto-friendly Variable Capital Company
-    EU,    // EU (MiCA) - Priority 3: Markets in Crypto-Assets regulation
-    UAE,   // UAE (SCA) - Priority 4: Securities and Commodities Authority
+    US,
+    SG,
+    EU,
+    UAE,
 }
 
 /// Investor classification for compliance checks
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InvestorStatus {
-    Unverified,        // Not KYC'd - cannot transact
-    KYCPending,        // KYC submitted, awaiting approval
-    Accredited,        // US Reg D accredited investor
-    Institutional,     // Banks, funds, qualified institutions
-    Qualified,         // Singapore VCC qualified investor
-    Restricted,        // Blacklisted or compliance hold
+    Unverified,
+    KYCPending,
+    Accredited,
+    Institutional,
+    Qualified,
+    Restricted,
 }
 
 // ============ COMPLIANCE RECORDS ============
 
-/// Complete compliance record for an address
+/// What the governors have recorded about an address
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComplianceRecord {
+    /// Read only when no identity contract is set.
     pub kyc_verified: bool,
     pub investor_status: InvestorStatus,
     pub jurisdictions: Vec<Jurisdiction>,
-    pub accreditation_expiry: u64,      // Unix timestamp - 0 means no expiry
-    pub daily_limit_used: i128,         // Amount used today
-    pub last_reset_timestamp: u64,      // Last daily limit reset
+    /// Unix timestamp. 0 means no expiry.
+    pub accreditation_expiry: u64,
 }
 
-/// Global transfer restrictions (policy-level controls)
+/// Transfer rules that apply to every holder
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransferRestrictions {
-    pub min_holding_period: u64,         // 7776000 (90 days in seconds)
-    pub max_ownership_percent: i128,     // 1000 (10% in basis points, 10000 = 100%)
+    /// Seconds. 0 in this build, so the check always passes.
+    pub min_holding_period: u64,
+    /// Basis points: 1000 is 10%.
+    pub max_ownership_percent: i128,
     pub allowed_jurisdictions: Vec<Jurisdiction>,
-    pub require_accreditation: bool,     // true for Reg D compliance
-    pub daily_transfer_limit: i128,      // 100_000_000000 ($100k with 6 decimals)
-    pub identity_contract: Option<Address>, // External SBT contract for cross-contract KYC
-}
-
-/// Transaction log entry for audit trail
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct TransactionRecord {
-    pub timestamp: u64,
-    pub from: Address,
-    pub to: Address,
-    pub amount: i128,
-    pub tx_type: Symbol,  // "transfer", "mint", "burn", "freeze", etc.
+    pub require_accreditation: bool,
+    /// Tokens (with 6 decimals) one address may send per UTC day.
+    pub daily_transfer_limit: i128,
+    pub identity_contract: Option<Address>,
 }
 
 // ============ GOVERNANCE STRUCTURES ============
 
-/// Multi-signature governance configuration
+/// Three governors, two approvals
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct Governors {
-    pub addresses: Vec<Address>,    // 3 governor addresses
-    pub required_sigs: u32,          // 2 required for execution
+    pub addresses: Vec<Address>,
+    pub required_sigs: u32,
 }
 
-/// Governance proposal for multi-sig approval
+/// Everything that needs two governors. The contract has no other way to do these.
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GovAction {
+    /// Create tokens for an address
+    Mint(Address, i128),
+    /// Destroy tokens held by an address
+    Burn(Address, i128),
+    /// Freeze (true) or unfreeze (false) an address
+    SetFrozen(Address, bool),
+    /// Write the compliance record of an address
+    SetRecord(Address, ComplianceRecord),
+    /// Point the token at an identity contract
+    SetIdentityContract(Address),
+    /// Halt (true) or reopen (false) every transfer
+    SetTradingHalted(bool),
+    /// Choose the token yield is paid in. Fixed after the first deposit.
+    SetYieldToken(Address),
+}
+
+/// A proposed action and who has approved it
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Proposal {
     pub id: u32,
     pub proposer: Address,
-    pub action: Symbol,              // "mint", "freeze", "update_kyc", etc.
-    pub parameters: Vec<Val>,        // Action-specific parameters
-    pub approvals: Vec<Address>,     // Addresses that have approved
-    pub expiry: u64,                 // Ledger sequence when proposal expires
-    pub executed: bool,              // Whether proposal has been executed
+    pub action: GovAction,
+    pub approvals: Vec<Address>,
+    /// Last ledger on which a second approval counts
+    pub expiry: u64,
+    pub executed: bool,
 }
-
-// ============ TOKEN METADATA ============
-
-/// Token metadata (SEP-41 compliant)
-#[contracttype]
-#[derive(Clone, Debug)]
-pub struct TokenMetadata {
-    pub name: String,
-    pub symbol: String,
-    pub decimals: u32,
-    pub total_supply: i128,
-    pub asset_type: String,          // "REAL_ESTATE", "PRIVATE_EQUITY", etc.
-}
-
-// ============ DEFAULT CONFIGURATIONS ============
-// Note: Default implementations moved inline to avoid Env parameter issues

@@ -1,110 +1,95 @@
 //! Event emissions for RWA token operations
+//!
+//! A call that returns an error is rolled back with its events, so a refused
+//! transfer leaves no event. The error code is the record.
 
-use soroban_sdk::{Env, Address, Symbol, String, symbol_short};
-use crate::InvestorStatus;
+use crate::{GovAction, InvestorStatus};
+use soroban_sdk::{symbol_short, Address, Env, String};
 
-// ============ TOKEN EVENTS ============
+// ============ TOKEN ============
 
 pub fn emit_transfer(env: &Env, from: Address, to: Address, amount: i128) {
-    env.events().publish(
-        (symbol_short!("transfer"),),
-        (from, to, amount)
-    );
+    env.events()
+        .publish((symbol_short!("transfer"),), (from, to, amount));
 }
 
 pub fn emit_mint(env: &Env, to: Address, amount: i128) {
-    env.events().publish(
-        (symbol_short!("mint"),),
-        (to, amount)
-    );
+    env.events().publish((symbol_short!("mint"),), (to, amount));
 }
 
 pub fn emit_burn(env: &Env, from: Address, amount: i128) {
-    env.events().publish(
-        (symbol_short!("burn"),),
-        (from, amount)
-    );
+    env.events()
+        .publish((symbol_short!("burn"),), (from, amount));
 }
 
 pub fn emit_approve(env: &Env, from: Address, spender: Address, amount: i128, expiration: u32) {
     env.events().publish(
         (symbol_short!("approve"),),
-        (from, spender, amount, expiration)
+        (from, spender, amount, expiration),
     );
 }
 
-// ============ COMPLIANCE EVENTS ============
+// ============ GOVERNOR ACTIONS ============
 
-pub fn emit_kyc_updated(env: &Env, address: Address, status: InvestorStatus) {
-    env.events().publish(
-        (symbol_short!("kyc_upd"),),
-        (address, status)
-    );
+pub fn emit_record_updated(env: &Env, address: Address, status: InvestorStatus) {
+    env.events()
+        .publish((symbol_short!("kyc_upd"),), (address, status));
 }
 
-pub fn emit_account_frozen(env: &Env, address: Address) {
-    env.events().publish(
-        (symbol_short!("frozen"),),
-        (address,)
-    );
+pub fn emit_frozen(env: &Env, address: Address, frozen: bool) {
+    let topic = if frozen {
+        symbol_short!("frozen")
+    } else {
+        symbol_short!("unfrozen")
+    };
+    env.events().publish((topic,), (address,));
 }
 
-pub fn emit_account_unfrozen(env: &Env, address: Address) {
-    env.events().publish(
-        (symbol_short!("unfrozen"),),
-        (address,)
-    );
+pub fn emit_trading_halted(env: &Env, halted: bool) {
+    env.events().publish((symbol_short!("halted"),), (halted,));
 }
 
-pub fn emit_compliance_violation(env: &Env, address: Address, reason: Symbol) {
-    env.events().publish(
-        (symbol_short!("violation"),),
-        (address, reason)
-    );
+pub fn emit_identity_contract_set(env: &Env, contract: Address) {
+    env.events()
+        .publish((symbol_short!("identity"),), (contract,));
 }
 
-// ============ GOVERNANCE EVENTS ============
+// ============ PROPOSALS ============
 
-pub fn emit_proposal_created(env: &Env, proposal_id: u32, proposer: Address, action: Symbol) {
-    env.events().publish(
-        (symbol_short!("proposal"),),
-        (proposal_id, proposer, action)
-    );
+pub fn emit_proposal_created(env: &Env, id: u32, proposer: Address, action: GovAction) {
+    env.events()
+        .publish((symbol_short!("proposal"),), (id, proposer, action));
 }
 
-pub fn emit_proposal_approved(env: &Env, proposal_id: u32, governor: Address) {
-    env.events().publish(
-        (symbol_short!("approved"),),
-        (proposal_id, governor)
-    );
+pub fn emit_proposal_approved(env: &Env, id: u32, governor: Address) {
+    env.events()
+        .publish((symbol_short!("approved"),), (id, governor));
 }
 
-pub fn emit_proposal_executed(env: &Env, proposal_id: u32) {
-    env.events().publish(
-        (symbol_short!("executed"),),
-        (proposal_id,)
-    );
+pub fn emit_proposal_executed(env: &Env, id: u32) {
+    env.events().publish((symbol_short!("executed"),), (id,));
 }
 
-pub fn emit_governor_added(env: &Env, governor: Address) {
-    env.events().publish(
-        (symbol_short!("gov_add"),),
-        (governor,)
-    );
+// ============ YIELD ============
+
+pub fn emit_yield_token_set(env: &Env, token: Address) {
+    env.events()
+        .publish((symbol_short!("yld_token"),), (token,));
 }
 
-pub fn emit_governor_removed(env: &Env, governor: Address) {
-    env.events().publish(
-        (symbol_short!("gov_rm"),),
-        (governor,)
-    );
+pub fn emit_yield_deposited(env: &Env, from: Address, amount: i128) {
+    env.events()
+        .publish((symbol_short!("yld_in"),), (from, amount));
 }
 
-// ============ INITIALIZATION EVENT ============
+pub fn emit_yield_claimed(env: &Env, user: Address, amount: i128) {
+    env.events()
+        .publish((symbol_short!("yld_out"),), (user, amount));
+}
+
+// ============ CONSTRUCTOR ============
 
 pub fn emit_initialized(env: &Env, name: String, symbol: String, total_supply: i128) {
-    env.events().publish(
-        (symbol_short!("init"),),
-        (name, symbol, total_supply)
-    );
+    env.events()
+        .publish((symbol_short!("init"),), (name, symbol, total_supply));
 }

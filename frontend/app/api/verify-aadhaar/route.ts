@@ -1,159 +1,63 @@
-import { verify } from '@anon-aadhaar/core'
 import * as StellarSDK from '@stellar/stellar-sdk'
 import { NextRequest, NextResponse } from 'next/server'
+import { CONTRACT_VERSION, IDENTITY_CONTRACT_ID, NETWORK_PASSPHRASE, RPC_URL } from '@/lib/deployment'
+import { contractErrorCode } from '@/lib/errors'
+import { relay, type Issued } from '@/lib/identity/relay'
+import { verifyTestProof } from '@/lib/identity/verify'
+import { signAndSend } from '@/lib/submit'
 
-// Stellar Configuration
-const RPC_URL = process.env.NEXT_PUBLIC_STELLAR_RPC_URL || 'https://soroban-testnet.stellar.org'
-const NETWORK_PASSPHRASE = StellarSDK.Networks.TESTNET
-const IDENTITY_CONTRACT_ID = process.env.NEXT_PUBLIC_IDENTITY_CONTRACT_ID!
+const { Api, Server, assembleTransaction } = StellarSDK.rpc
 
-// Initialize Soroban RPC client
-const server = new StellarSDK.rpc.Server(RPC_URL)
+/** Record the wallet in the identity contract, signed and paid for by the relayer */
+async function issue(wallet: string, nullifier: Uint8Array): Promise<Issued> {
+  try {
+    const secret = process.env.RELAYER_SECRET_KEY
+    if (!secret) throw new Error('RELAYER_SECRET_KEY is not set')
+    const relayer = StellarSDK.Keypair.fromSecret(secret)
+    const server = new Server(RPC_URL)
+
+    const tx = new StellarSDK.TransactionBuilder(await server.getAccount(relayer.publicKey()), {
+      fee: StellarSDK.BASE_FEE,
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(
+        new StellarSDK.Contract(IDENTITY_CONTRACT_ID).call(
+          'verify_user',
+          new StellarSDK.Address(wallet).toScVal(),
+          StellarSDK.xdr.ScVal.scvBytes(Buffer.from(nullifier))
+        )
+      )
+      .setTimeout(30)
+      .build()
+
+    // The simulation runs the contract, so a refusal costs the relayer nothing
+    const simulated = await server.simulateTransaction(tx)
+    if (Api.isSimulationError(simulated)) {
+      const code = contractErrorCode(simulated.error)
+      if (code === null) throw new Error(simulated.error)
+      return { ok: false, code }
+    }
+
+    const { hash } = await signAndSend(assembleTransaction(tx, simulated).build().toXDR(), {
+      signingEnabled: true,
+      sign: async (xdr) => {
+        const ready = StellarSDK.TransactionBuilder.fromXDR(xdr, NETWORK_PASSPHRASE)
+        ready.sign(relayer)
+        return ready.toXDR()
+      },
+      send: (xdr) => server.sendTransaction(StellarSDK.TransactionBuilder.fromXDR(xdr, NETWORK_PASSPHRASE)),
+      get: (hash) => server.getTransaction(hash),
+      wait: () => new Promise((resolve) => setTimeout(resolve, 2000)),
+    })
+    return { ok: true, hash }
+  } catch (error) {
+    console.error('The relayer could not record a proof:', error)
+    throw error
+  }
+}
 
 export async function POST(request: NextRequest) {
-    try {
-        const { proof, userAddress } = await request.json()
-
-        // Validate input
-        if (!proof || !userAddress) {
-            return NextResponse.json(
-                { error: 'Missing proof or userAddress' },
-                { status: 400 }
-            )
-        }
-
-        // Validate user address format
-        if (typeof userAddress !== 'string' || userAddress.length !== 56 || !userAddress.startsWith('G')) {
-            return NextResponse.json(
-                { error: 'Invalid Stellar address format' },
-                { status: 400 }
-            )
-        }
-
-        // Step 1: Verify the Anon Aadhaar ZK Proof
-        console.log('Verifying Anon Aadhaar proof...')
-
-        const isValid = await verify(proof)
-
-        if (!isValid) {
-            console.error('ZK Proof verification failed')
-            return NextResponse.json(
-                { error: 'Invalid ZK proof - verification failed' },
-                { status: 401 }
-            )
-        }
-
-        console.log('ZK Proof verified successfully!')
-
-        // Step 2: Get the relayer keypair from environment
-        const relayerSecretKey = process.env.RELAYER_SECRET_KEY
-        if (!relayerSecretKey) {
-            console.error('RELAYER_SECRET_KEY not configured')
-            return NextResponse.json(
-                { error: 'Relayer not configured' },
-                { status: 500 }
-            )
-        }
-
-        const relayerKeypair = StellarSDK.Keypair.fromSecret(relayerSecretKey)
-        const relayerPublicKey = relayerKeypair.publicKey()
-
-        console.log('Relayer public key:', relayerPublicKey)
-
-        // Step 3: Build the verify_user transaction
-        const contract = new StellarSDK.Contract(IDENTITY_CONTRACT_ID)
-
-        const operation = contract.call(
-            'verify_user',
-            StellarSDK.nativeToScVal(userAddress, { type: 'address' })
-        )
-
-        // Get the relayer account with current sequence number
-        const sourceAccount = await server.getAccount(relayerPublicKey)
-
-        const transaction = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        // Step 4: Simulate and prepare the transaction
-        const simulated = await server.simulateTransaction(transaction)
-
-        if (!StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-            console.error('Transaction simulation failed:', simulated)
-            return NextResponse.json(
-                { error: 'Transaction simulation failed' },
-                { status: 500 }
-            )
-        }
-
-        const preparedTx = StellarSDK.rpc.assembleTransaction(
-            transaction,
-            simulated
-        ).build()
-
-        // Step 5: Sign with the relayer key
-        preparedTx.sign(relayerKeypair)
-
-        // Step 6: Submit the transaction
-        console.log('Submitting transaction to Stellar network...')
-
-        const sendResponse = await server.sendTransaction(preparedTx)
-
-        if (sendResponse.status === 'PENDING') {
-            // Wait for transaction to complete
-            let txResponse = await server.getTransaction(sendResponse.hash)
-
-            // Poll for completion (max 30 seconds)
-            const maxWaitTime = 30000
-            const pollInterval = 1000
-            let waitedTime = 0
-
-            while (txResponse.status === 'NOT_FOUND' && waitedTime < maxWaitTime) {
-                await new Promise(resolve => setTimeout(resolve, pollInterval))
-                waitedTime += pollInterval
-                txResponse = await server.getTransaction(sendResponse.hash)
-            }
-
-            if (txResponse.status === 'SUCCESS') {
-                console.log('Transaction successful! Hash:', sendResponse.hash)
-                return NextResponse.json({
-                    success: true,
-                    message: 'SBT issued successfully',
-                    transactionHash: sendResponse.hash,
-                    userAddress: userAddress,
-                })
-            } else {
-                console.error('Transaction failed:', txResponse)
-                return NextResponse.json(
-                    { error: 'Transaction failed', status: txResponse.status },
-                    { status: 500 }
-                )
-            }
-        } else if (sendResponse.status === 'ERROR') {
-            console.error('Transaction error:', sendResponse)
-            return NextResponse.json(
-                { error: 'Transaction submission error' },
-                { status: 500 }
-            )
-        }
-
-        return NextResponse.json({
-            success: true,
-            message: 'Verification initiated',
-            transactionHash: sendResponse.hash,
-        })
-
-    } catch (error) {
-        console.error('Verification error:', error)
-        return NextResponse.json(
-            {
-                error: error instanceof Error ? error.message : 'Internal server error',
-            },
-            { status: 500 }
-        )
-    }
+  const body = await request.json().catch(() => null)
+  const answer = await relay(body, { contractVersion: CONTRACT_VERSION, verifyProof: verifyTestProof, issue })
+  return NextResponse.json(answer.body, { status: answer.status })
 }

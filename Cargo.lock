@@ -165,6 +165,7 @@ dependencies = [
 name = "astralink-rwa-token"
 version = "1.0.0"
 dependencies = [
+ "identity-sbt",
  "soroban-sdk",
 ]
 
