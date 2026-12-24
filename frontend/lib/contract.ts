@@ -1,515 +1,212 @@
-import * as StellarSDK from '@stellar/stellar-sdk'
+/**
+ * Everything the site reads from testnet, and the transactions it can prepare.
+ *
+ * Reading needs no wallet: a call is simulated by the public RPC server and nothing
+ * is written. This file pulls in the Stellar SDK, so the walk-through loads it only
+ * when its testnet panel comes into view.
+ */
+import {
+  Account,
+  Address,
+  Contract,
+  nativeToScVal,
+  rpc,
+  scValToNative,
+  StrKey,
+  TransactionBuilder,
+  xdr,
+} from '@stellar/stellar-sdk'
+import { actionToScVal, parseAction, parseRecord, type ComplianceRecord, type GovAction } from './actions.ts'
+import {
+  CONTRACT_VERSION,
+  DECIMALS,
+  IDENTITY_CONTRACT_ID,
+  NETWORK_PASSPHRASE,
+  RPC_URL,
+  TOKEN_CONTRACT_ID,
+  type TestnetState,
+} from './deployment.ts'
+import { contractErrorCode } from './errors.ts'
+import { formatUnits } from './format.ts'
 
-// Contract Configuration
-export const CONTRACT_ID = 'CBEHEOVOYODO7D62TFMNMI6EVK6NOLH7MLLUHNKWRGDZATP356YSHQL3'
-export const IDENTITY_CONTRACT_ID = 'CD5ZWBKB4H3HV63Z5TVDOMRNBIQNCUWONHXP5AEDUN52MAPXEIRJNJYH'
-export const NETWORK_PASSPHRASE = StellarSDK.Networks.TESTNET
-export const RPC_URL = 'https://soroban-testnet.stellar.org'
+export const server = new rpc.Server(RPC_URL)
 
-// Initialize Soroban RPC client
-export const server = new StellarSDK.rpc.Server(RPC_URL)
+const address = (value: string) => new Address(value).toScVal()
 
-// Dummy account for read-only simulations (any valid Stellar address works)
-const SIMULATION_ACCOUNT = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF'
+export function isAddress(value: string): boolean {
+  return StrKey.isValidEd25519PublicKey(value) || StrKey.isValidContract(value)
+}
 
-// Helper to build transaction
-export async function buildTransaction(
-    sourceAccount: string,
-    operation: any
-) {
-    // For read-only operations (simulations), we need an Account object
-    // We'll create a dummy account since simulations don't need real account data
-    const account = new StellarSDK.Account(sourceAccount, '0')
+export type CallResult = { ok: true; value: unknown } | { ok: false; code: number | null }
 
-    const transaction = new StellarSDK.TransactionBuilder(account, {
-        fee: StellarSDK.BASE_FEE,
-        networkPassphrase: NETWORK_PASSPHRASE,
+/** Run a call without signing or sending it. The account only has to be a valid address. */
+async function simulate(contractId: string, method: string, ...args: xdr.ScVal[]): Promise<CallResult> {
+  const nobody = new Account(StrKey.encodeEd25519PublicKey(Buffer.alloc(32)), '0')
+  const tx = new TransactionBuilder(nobody, { fee: '100', networkPassphrase: NETWORK_PASSPHRASE })
+    .addOperation(new Contract(contractId).call(method, ...args))
+    .setTimeout(30)
+    .build()
+  const result = await server.simulateTransaction(tx)
+  if (rpc.Api.isSimulationError(result)) return { ok: false, code: contractErrorCode(result.error) }
+  return { ok: true, value: result.result ? scValToNative(result.result.retval) : undefined }
+}
+
+/** A view that always has an answer. Anything else means testnet is not reachable or was reset. */
+async function view<T>(contractId: string, method: string, ...args: xdr.ScVal[]): Promise<T> {
+  const result = await simulate(contractId, method, ...args)
+  if (!result.ok) throw new Error(`${method} did not answer`)
+  return result.value as T
+}
+
+/**
+ * The token's state, read from its storage. The first version has no view for its
+ * governors, and both versions keep them under the same keys.
+ */
+export async function readTestnet(): Promise<TestnetState> {
+  const keys = ['name', 'symbol', 'supply', 'govs', 'prop_cnt', 'restrict']
+  const { entries } = await server.getLedgerEntries(
+    ...keys.map((name) =>
+      xdr.LedgerKey.contractData(
+        new xdr.LedgerKeyContractData({
+          contract: new Address(TOKEN_CONTRACT_ID).toScAddress(),
+          key: xdr.ScVal.scvSymbol(name),
+          durability: xdr.ContractDataDurability.persistent(),
+        })
+      )
+    )
+  )
+  const stored = new Map(
+    entries.map((entry) => {
+      const data = entry.val.contractData()
+      return [data.key().sym().toString(), scValToNative(data.val())]
     })
-        .addOperation(operation)
-        .setTimeout(30)
-        .build()
-
-    return transaction
+  )
+  if (stored.size !== keys.length) throw new Error('The token is not on testnet')
+  return {
+    name: stored.get('name'),
+    symbol: stored.get('symbol'),
+    supply: formatUnits(stored.get('supply'), DECIMALS),
+    governors: stored.get('govs').addresses,
+    proposals: Number(stored.get('prop_cnt')),
+    identityContract: stored.get('restrict').identity_contract ?? null,
+  }
 }
 
-// Helper to simulate transaction
-export async function simulateTransaction(transaction: any) {
-    const simulated = await server.simulateTransaction(transaction)
-
-    if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-        return StellarSDK.rpc.assembleTransaction(
-            transaction,
-            simulated
-        ).build()
-    } else {
-        // Extract error details from the simulation response
-        let errorMessage = 'Simulation failed'
-
-        if (StellarSDK.rpc.Api.isSimulationError(simulated)) {
-            errorMessage = simulated.error || 'Unknown simulation error'
-        } else if (StellarSDK.rpc.Api.isSimulationRestore(simulated)) {
-            errorMessage = 'Simulation requires ledger entry restoration - contract state may have expired'
-        }
-
-        console.error('Simulation failed with details:', simulated)
-        throw new Error(errorMessage)
-    }
+export interface AccountState {
+  balance: bigint
+  record: ComplianceRecord | null
+  frozen: boolean
+  identityToken: boolean
+  pendingYield: bigint
 }
 
-// Contract methods - Read operations (no signature required)
-export const contract = {
-    // Token metadata
-    name: async (): Promise<string> => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-        const operation = contract.call('name')
-
-        const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-        const simulated = await server.simulateTransaction(tx)
-
-        if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-            return StellarSDK.scValToNative(simulated.result!.retval)
-        }
-        throw new Error('Failed to fetch name')
-    },
-
-    symbol: async (): Promise<string> => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-        const operation = contract.call('symbol')
-
-        const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-        const simulated = await server.simulateTransaction(tx)
-
-        if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-            return StellarSDK.scValToNative(simulated.result!.retval)
-        }
-        throw new Error('Failed to fetch symbol')
-    },
-
-    decimals: async (): Promise<number> => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-        const operation = contract.call('decimals')
-
-        const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-        const simulated = await server.simulateTransaction(tx)
-
-        if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-            return StellarSDK.scValToNative(simulated.result!.retval)
-        }
-        throw new Error('Failed to fetch decimals')
-    },
-
-    totalSupply: async (): Promise<bigint> => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-        const operation = contract.call('total_supply')
-
-        const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-        const simulated = await server.simulateTransaction(tx)
-
-        if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-            return StellarSDK.scValToNative(simulated.result!.retval)
-        }
-        throw new Error('Failed to fetch total supply')
-    },
-
-    balance: async (address: string): Promise<bigint> => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-        const addressScVal = StellarSDK.nativeToScVal(address, { type: 'address' })
-        const operation = contract.call('balance', addressScVal)
-
-        const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-        const simulated = await server.simulateTransaction(tx)
-
-        if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-            return StellarSDK.scValToNative(simulated.result!.retval)
-        }
-        throw new Error('Failed to fetch balance')
-    },
-
-    getKycStatus: async (address: string): Promise<any | null> => {
-        try {
-            const contract = new StellarSDK.Contract(CONTRACT_ID)
-            const addressScVal = StellarSDK.nativeToScVal(address, { type: 'address' })
-            const operation = contract.call('get_kyc_status', addressScVal)
-
-            const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-            const simulated = await server.simulateTransaction(tx)
-
-            if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-                return StellarSDK.scValToNative(simulated.result!.retval)
-            }
-            // No KYC record exists for this address
-            return null
-        } catch {
-            // Contract call failed - likely no KYC record
-            return null
-        }
-    },
-
-    isFrozen: async (address: string): Promise<boolean> => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-        const addressScVal = StellarSDK.nativeToScVal(address, { type: 'address' })
-        const operation = contract.call('is_frozen', addressScVal)
-
-        const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-        const simulated = await server.simulateTransaction(tx)
-
-        if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-            return StellarSDK.scValToNative(simulated.result!.retval)
-        }
-        return false
-    },
-
-    getProposal: async (proposalId: number): Promise<any> => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-        const idScVal = StellarSDK.nativeToScVal(proposalId, { type: 'u32' })
-        const operation = contract.call('get_proposal', idScVal)
-
-        const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-        const simulated = await server.simulateTransaction(tx)
-
-        if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-            return StellarSDK.scValToNative(simulated.result!.retval)
-        }
-        throw new Error('Failed to fetch proposal')
-    },
-
-    isGovernor: async (address: string): Promise<boolean> => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-        const addressScVal = StellarSDK.nativeToScVal(address, { type: 'address' })
-        const operation = contract.call('is_governor', addressScVal)
-
-        const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-        const simulated = await server.simulateTransaction(tx)
-
-        if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-            return StellarSDK.scValToNative(simulated.result!.retval)
-        }
-        return false
-    },
-
-    // Yield streaming - get pending yield for a user
-    getPendingYield: async (address: string): Promise<bigint> => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-        const addressScVal = StellarSDK.nativeToScVal(address, { type: 'address' })
-        const operation = contract.call('pending_yield', addressScVal)
-
-        const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-        const simulated = await server.simulateTransaction(tx)
-
-        if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-            return StellarSDK.scValToNative(simulated.result!.retval)
-        }
-        return BigInt(0)
-    },
+export async function readAccount(account: string): Promise<AccountState> {
+  const who = address(account)
+  const [balance, record, frozen, identityToken, pendingYield] = await Promise.all([
+    view<bigint>(TOKEN_CONTRACT_ID, 'balance', who),
+    simulate(TOKEN_CONTRACT_ID, 'get_kyc_status', who),
+    view<boolean>(TOKEN_CONTRACT_ID, 'is_frozen', who),
+    view<boolean>(IDENTITY_CONTRACT_ID, 'has_sbt', who),
+    view<bigint>(TOKEN_CONTRACT_ID, 'pending_yield', who),
+  ])
+  return {
+    balance,
+    record: record.ok ? parseRecord(record.value as Record<string, unknown>) : null,
+    frozen,
+    identityToken,
+    pendingYield,
+  }
 }
 
-// Write operations (require Freighter signature)
-export const writeContract = {
-    transfer: async (from: string, to: string, amount: bigint) => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-
-        const operation = contract.call(
-            'transfer',
-            StellarSDK.nativeToScVal(from, { type: 'address' }),
-            StellarSDK.nativeToScVal(to, { type: 'address' }),
-            StellarSDK.nativeToScVal(amount, { type: 'i128' })
-        )
-
-        // For write operations, we need the real account with correct sequence number
-        const sourceAccount = await server.getAccount(from)
-        const tx = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        const prepared = await simulateTransaction(tx)
-
-        return prepared.toXDR()
-    },
-
-    approve: async (from: string, spender: string, amount: bigint, expiration: number) => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-
-        const operation = contract.call(
-            'approve',
-            StellarSDK.nativeToScVal(from, { type: 'address' }),
-            StellarSDK.nativeToScVal(spender, { type: 'address' }),
-            StellarSDK.nativeToScVal(amount, { type: 'i128' }),
-            StellarSDK.nativeToScVal(expiration, { type: 'u32' })
-        )
-
-        const sourceAccount = await server.getAccount(from)
-        const tx = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        const prepared = await simulateTransaction(tx)
-
-        return prepared.toXDR()
-    },
-
-    propose: async (
-        proposer: string,
-        action: string,
-        parameters: any[],
-        expiryLedgers: number
-    ) => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-
-        const operation = contract.call(
-            'propose',
-            StellarSDK.nativeToScVal(proposer, { type: 'address' }),
-            StellarSDK.nativeToScVal(action, { type: 'symbol' }),
-            StellarSDK.nativeToScVal(parameters, { type: 'vec' }),
-            StellarSDK.nativeToScVal(expiryLedgers, { type: 'u32' })
-        )
-
-        const sourceAccount = await server.getAccount(proposer)
-        const tx = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        const prepared = await simulateTransaction(tx)
-
-        return prepared.toXDR()
-    },
-
-    approveProposal: async (governor: string, proposalId: number) => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-
-        const operation = contract.call(
-            'approve_proposal',
-            StellarSDK.nativeToScVal(governor, { type: 'address' }),
-            StellarSDK.nativeToScVal(proposalId, { type: 'u32' })
-        )
-
-        const sourceAccount = await server.getAccount(governor)
-        const tx = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        const prepared = await simulateTransaction(tx)
-
-        return prepared.toXDR()
-    },
-
-    // Identity Configuration - set external SBT contract for KYC
-    setIdentityContract: async (governor: string, identityContract: string) => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-
-        const operation = contract.call(
-            'set_identity_contract',
-            StellarSDK.nativeToScVal(governor, { type: 'address' }),
-            StellarSDK.nativeToScVal(identityContract, { type: 'address' })
-        )
-
-        const sourceAccount = await server.getAccount(governor)
-        const tx = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        const prepared = await simulateTransaction(tx)
-
-        return prepared.toXDR()
-    },
-
-    // Yield Streaming - deposit yield for token holders
-    depositYield: async (admin: string, token: string, amount: bigint) => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-
-        const operation = contract.call(
-            'deposit_yield',
-            StellarSDK.nativeToScVal(admin, { type: 'address' }),
-            StellarSDK.nativeToScVal(token, { type: 'address' }),
-            StellarSDK.nativeToScVal(amount, { type: 'i128' })
-        )
-
-        const sourceAccount = await server.getAccount(admin)
-        const tx = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        const prepared = await simulateTransaction(tx)
-
-        return prepared.toXDR()
-    },
-
-    // Yield Streaming - claim accumulated yield
-    claimYield: async (user: string) => {
-        const contract = new StellarSDK.Contract(CONTRACT_ID)
-
-        const operation = contract.call(
-            'claim_yield',
-            StellarSDK.nativeToScVal(user, { type: 'address' })
-        )
-
-        const sourceAccount = await server.getAccount(user)
-        const tx = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        const prepared = await simulateTransaction(tx)
-
-        return prepared.toXDR()
-    },
+/** Ask the deployed token whether it would accept a transfer. Nothing moves. */
+export function dryRunTransfer(from: string, to: string, amount: bigint): Promise<CallResult> {
+  return simulate(TOKEN_CONTRACT_ID, 'transfer', address(from), address(to), nativeToScVal(amount, { type: 'i128' }))
 }
 
-// Helper to format token amount with decimals
-export function formatTokenAmount(amount: bigint, decimals: number = 6): string {
-    const divisor = BigInt(10 ** decimals)
-    const whole = amount / divisor
-    const fraction = amount % divisor
-
-    const fractionStr = fraction.toString().padStart(decimals, '0')
-    return `${whole}.${fractionStr}`
+export interface Proposal {
+  id: number
+  action: GovAction
+  approvals: string[]
+  executed: boolean
+  /** Past its last ledger without a second approval */
+  expired: boolean
 }
 
-// Helper to parse token amount to bigint
-export function parseTokenAmount(amount: string, decimals: number = 6): bigint {
-    const [whole, fraction = '0'] = amount.split('.')
-    const paddedFraction = fraction.padEnd(decimals, '0').slice(0, decimals)
-    const combined = whole + paddedFraction
-    return BigInt(combined)
+/** The latest proposals, newest first. Version 2 only: the first version stored them differently. */
+export async function readProposals(limit = 20): Promise<Proposal[]> {
+  if ((CONTRACT_VERSION as number) < 2) return []
+  const [count, { sequence }] = await Promise.all([
+    view<number>(TOKEN_CONTRACT_ID, 'proposal_count'),
+    server.getLatestLedger(),
+  ])
+  const ids = Array.from({ length: Math.min(count, limit) }, (_, i) => count - 1 - i)
+  return Promise.all(
+    ids.map(async (id) => {
+      const raw = await view<{ action: unknown[]; approvals: string[]; executed: boolean; expiry: bigint }>(
+        TOKEN_CONTRACT_ID,
+        'get_proposal',
+        xdr.ScVal.scvU32(id)
+      )
+      return {
+        id,
+        action: parseAction(raw.action),
+        approvals: raw.approvals,
+        executed: raw.executed,
+        expired: !raw.executed && sequence > Number(raw.expiry),
+      }
+    })
+  )
 }
 
-// ============ IDENTITY SBT CONTRACT ============
+/** The calls a wallet can sign. Names and argument types follow contracts/rwa-token/src/lib.rs. */
+export type TokenCall =
+  | { method: 'transfer'; from: string; to: string; amount: bigint }
+  | { method: 'claim_yield'; user: string }
+  | { method: 'deposit_yield'; governor: string; amount: bigint }
+  | { method: 'propose'; proposer: string; action: GovAction; expiryLedgers: number }
+  | { method: 'approve_proposal'; governor: string; id: number }
 
-// Identity contract read operations
-export const identityContract = {
-    // Check if user has a valid SBT (Soulbound Token)
-    checkSBT: async (user: string): Promise<boolean> => {
-        try {
-            const contract = new StellarSDK.Contract(IDENTITY_CONTRACT_ID)
-            const userScVal = StellarSDK.nativeToScVal(user, { type: 'address' })
-            const operation = contract.call('has_sbt', userScVal)
-
-            const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-            const simulated = await server.simulateTransaction(tx)
-
-            if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-                return StellarSDK.scValToNative(simulated.result!.retval)
-            }
-            return false
-        } catch {
-            // Contract not deployed or call failed
-            return false
-        }
-    },
-
-    // Get admin address
-    getAdmin: async (): Promise<string | null> => {
-        try {
-            const contract = new StellarSDK.Contract(IDENTITY_CONTRACT_ID)
-            const operation = contract.call('get_admin')
-
-            const tx = await buildTransaction(SIMULATION_ACCOUNT, operation)
-            const simulated = await server.simulateTransaction(tx)
-
-            if (StellarSDK.rpc.Api.isSimulationSuccess(simulated)) {
-                return StellarSDK.scValToNative(simulated.result!.retval)
-            }
-            return null
-        } catch {
-            return null
-        }
-    },
+export function callArguments(call: TokenCall): xdr.ScVal[] {
+  switch (call.method) {
+    case 'transfer':
+      return [address(call.from), address(call.to), nativeToScVal(call.amount, { type: 'i128' })]
+    case 'claim_yield':
+      return [address(call.user)]
+    case 'deposit_yield':
+      return [address(call.governor), nativeToScVal(call.amount, { type: 'i128' })]
+    case 'propose':
+      return [address(call.proposer), actionToScVal(call.action), xdr.ScVal.scvU32(call.expiryLedgers)]
+    case 'approve_proposal':
+      return [address(call.governor), xdr.ScVal.scvU32(call.id)]
+  }
 }
 
-// Identity contract write operations (require signature)
-export const writeIdentityContract = {
-    // Verify a user (issue SBT) - requires admin signature
-    verifyUser: async (admin: string, userToVerify: string) => {
-        const contract = new StellarSDK.Contract(IDENTITY_CONTRACT_ID)
-
-        const operation = contract.call(
-            'verify_user',
-            StellarSDK.nativeToScVal(userToVerify, { type: 'address' })
-        )
-
-        const sourceAccount = await server.getAccount(admin)
-        const tx = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        const prepared = await simulateTransaction(tx)
-
-        return prepared.toXDR()
-    },
-
-    // Revoke a user's SBT - requires admin signature
-    revokeUser: async (admin: string, userToRevoke: string) => {
-        const contract = new StellarSDK.Contract(IDENTITY_CONTRACT_ID)
-
-        const operation = contract.call(
-            'revoke_user',
-            StellarSDK.nativeToScVal(userToRevoke, { type: 'address' })
-        )
-
-        const sourceAccount = await server.getAccount(admin)
-        const tx = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        const prepared = await simulateTransaction(tx)
-
-        return prepared.toXDR()
-    },
-
-    // Initialize identity contract - requires admin signature
-    initialize: async (admin: string) => {
-        const contract = new StellarSDK.Contract(IDENTITY_CONTRACT_ID)
-
-        const operation = contract.call(
-            'initialize',
-            StellarSDK.nativeToScVal(admin, { type: 'address' })
-        )
-
-        const sourceAccount = await server.getAccount(admin)
-        const tx = new StellarSDK.TransactionBuilder(sourceAccount, {
-            fee: StellarSDK.BASE_FEE,
-            networkPassphrase: NETWORK_PASSPHRASE,
-        })
-            .addOperation(operation)
-            .setTimeout(30)
-            .build()
-
-        const prepared = await simulateTransaction(tx)
-
-        return prepared.toXDR()
-    },
+export class ContractRefusal extends Error {
+  readonly code: number
+  constructor(code: number) {
+    super(`The contract refused the call with error ${code}`)
+    this.code = code
+  }
 }
+
+/** Build a call for `signer`, with the fee and footprint testnet asks for. Not yet signed. */
+export async function prepare(signer: string, call: TokenCall): Promise<string> {
+  const tx = new TransactionBuilder(await server.getAccount(signer), {
+    fee: '100',
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(new Contract(TOKEN_CONTRACT_ID).call(call.method, ...callArguments(call)))
+    .setTimeout(120)
+    .build()
+  const simulated = await server.simulateTransaction(tx)
+  if (rpc.Api.isSimulationError(simulated)) {
+    const code = contractErrorCode(simulated.error)
+    throw code === null ? new Error('Testnet could not run this call.') : new ContractRefusal(code)
+  }
+  return rpc.assembleTransaction(tx, simulated).build().toXDR()
+}
+
+export const sendSigned = (signedXdr: string) =>
+  server.sendTransaction(TransactionBuilder.fromXDR(signedXdr, NETWORK_PASSPHRASE))
+
+export const getResult = (hash: string) => server.getTransaction(hash)

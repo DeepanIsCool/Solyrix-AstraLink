@@ -1,62 +1,41 @@
-import defaultTheme from 'tailwindcss/defaultTheme'
 import type { Config } from 'tailwindcss'
+import { fontFamily } from 'tailwindcss/defaultTheme'
 
-const { fontFamily } = defaultTheme
-
+/**
+ * The site looks like a share transfer slip: ink and rubber stamps on tinted safety
+ * paper. Every text colour is at least 4.6:1 on both grounds.
+ */
 const config: Config = {
-  content: [
-    './pages/**/*.{js,ts,jsx,tsx,mdx}',
-    './components/**/*.{js,ts,jsx,tsx,mdx}',
-    './app/**/*.{js,ts,jsx,tsx,mdx}',
-  ],
+  content: ['./components/**/*.{ts,tsx}', './app/**/*.{ts,tsx}'],
   theme: {
+    colors: {
+      transparent: 'transparent',
+      current: 'currentColor',
+      white: '#FFFFFF',
+      paper: '#D9E6DF', // page ground
+      sheet: '#F9FCFA', // forms and tables
+      ink: '#0E3B32', // text and buttons
+      quiet: '#4C6A60', // secondary text
+      control: '#5F8174', // outlines of inputs
+      line: '#A9C2B7', // rules between rows, decoration only
+      stamp: '#4A3A8C', // passed
+      cancel: '#A81C2B', // returned
+    },
     extend: {
-      colors: {
-        // Dark Obsidian Backbone
-        obsidian: {
-          950: '#030303', // Main background
-          900: '#0A0A0A', // Surface
-          800: '#121212', // Card background (solid fallback)
-          700: '#1E1E1E', // Border lighter
-        },
-        // Primary Brand: Electric Gold
-        gold: {
-          400: '#FACC15', // Neon gold
-          500: '#EAB308', // Standard gold
-          600: '#CA8A04', // Deep gold
-        },
-        // Secondary: Cyber Purple
-        purple: {
-          500: '#A855F7',
-          900: '#581C87',
-        },
-        // Functional
-        success: '#4ADE80', // Neon green
-        error: '#F87171',   // Soft red
-        glass: {
-          100: 'rgba(255, 255, 255, 0.03)',
-          200: 'rgba(255, 255, 255, 0.08)',
-          300: 'rgba(255, 255, 255, 0.12)',
-        }
-      },
       fontFamily: {
-        heading: ['var(--font-geist-mono)', ...fontFamily.mono],
-        sans: ['var(--font-geist-sans)', ...fontFamily.sans],
+        sans: ['var(--font-archivo)', ...fontFamily.sans],
+        serif: ['var(--font-besley)', ...fontFamily.serif],
+        mark: ['Barbra', 'var(--font-besley)', ...fontFamily.serif],
       },
-      backgroundImage: {
-        'glow-gradient': 'linear-gradient(135deg, rgba(250, 204, 21, 0.15) 0%, rgba(168, 85, 247, 0.05) 100%)',
-        'glass-gradient': 'linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0) 100%)',
+      fontSize: {
+        small: ['0.9375rem', { lineHeight: '1.5' }],
+        base: ['1.0625rem', { lineHeight: '1.6' }],
+        lead: ['1.1875rem', { lineHeight: '1.55' }],
+        title: ['1.375rem', { lineHeight: '1.3' }],
+        section: ['clamp(1.625rem, 1.3rem + 1.4vw, 2.25rem)', { lineHeight: '1.15' }],
+        display: ['clamp(2.125rem, 1.3rem + 3.4vw, 3.75rem)', { lineHeight: '1.05' }],
       },
-      animation: {
-        'pulse-slow': 'pulse 4s cubic-bezier(0.4, 0, 0.6, 1) infinite',
-        'float': 'float 6s ease-in-out infinite',
-      },
-      keyframes: {
-        float: {
-          '0%, 100%': { transform: 'translateY(0)' },
-          '50%': { transform: 'translateY(-10px)' },
-        }
-      }
+      maxWidth: { page: '74rem', text: '40rem' },
     },
   },
   plugins: [],

@@ -1,213 +1,154 @@
-//! Compliance engine for RWA token transfers
+//! The checks a transfer must pass, in order
 
-use soroban_sdk::{Env, Address, Vec};
-use crate::{
-    ComplianceRecord, TransferRestrictions, InvestorStatus, Jurisdiction, RWAError,
-    storage, events,
-};
+use crate::{storage, ComplianceRecord, InvestorStatus, RWAError, TransferRestrictions};
+use soroban_sdk::{symbol_short, Address, Env};
 
-/// Verify if a transfer meets all compliance requirements
+/// Run checks 1 to 10. The first one that fails is the error the caller gets.
+/// Check 11 (the sender has the tokens) is in `lib.rs`, where the balance moves.
+///
+/// `walkthrough.rs` tests this order, because the public walk-through prints it.
 pub fn verify_transfer(
     env: &Env,
     from: &Address,
     to: &Address,
     amount: i128,
 ) -> Result<(), RWAError> {
-    // 1. Check if trading is halted globally
-    if is_trading_halted(env) {
+    // 1. Trading is open
+    if storage::is_trading_halted(env) {
         return Err(RWAError::TradingSuspended);
     }
-    
-    // 2. Check if accounts are frozen
+
+    // 2. Neither account is frozen
     if storage::is_frozen(env, from) || storage::is_frozen(env, to) {
         return Err(RWAError::AccountFrozen);
     }
-    
-    // 3. Get compliance records (still needed for other checks)
+
+    // 3. Both have a compliance record
     let from_record = get_compliance_record(env, from)?;
     let to_record = get_compliance_record(env, to)?;
-    
-    // 4. Get transfer restrictions (moved up for identity check)
     let restrictions = get_transfer_restrictions(env);
-    
-    // 5. PRIORITY 1: Cross-Contract SBT Verification OR Local KYC
-    if let Some(ref identity_contract) = restrictions.identity_contract {
-        // Use external Identity SBT contract for verification
-        let identity_client = crate::IdentityClient::new(env, identity_contract);
-        if !identity_client.has_sbt(from) {
-            events::emit_compliance_violation(env, from.clone(), soroban_sdk::symbol_short!("NO_SBT"));
-            return Err(RWAError::KYCRequired);
+
+    // 4. Both have a verified identity: a token in the identity contract, or the
+    //    flag on the record when no identity contract is set
+    let identified = match &restrictions.identity_contract {
+        Some(contract) => {
+            let identity = crate::IdentityClient::new(env, contract);
+            identity.has_sbt(from) && identity.has_sbt(to)
         }
-        if !identity_client.has_sbt(to) {
-            events::emit_compliance_violation(env, to.clone(), soroban_sdk::symbol_short!("NO_SBT"));
-            return Err(RWAError::KYCRequired);
-        }
-    } else {
-        // Fallback to local KYC check for backward compatibility
-        if !from_record.kyc_verified || !to_record.kyc_verified {
-            events::emit_compliance_violation(env, from.clone(), soroban_sdk::symbol_short!("NO_KYC"));
-            return Err(RWAError::KYCRequired);
-        }
+        None => from_record.kyc_verified && to_record.kyc_verified,
+    };
+    if !identified {
+        return Err(RWAError::IdentityRequired);
     }
-    
-    // 6. Check KYC expiration (still applies for accreditation expiry)
-    let current_time = env.ledger().timestamp();
-    if from_record.accreditation_expiry > 0 && from_record.accreditation_expiry < current_time {
+
+    // 5. Neither accreditation has expired
+    let now = env.ledger().timestamp();
+    if has_expired(&from_record, now) || has_expired(&to_record, now) {
         return Err(RWAError::KYCExpired);
     }
-    if to_record.accreditation_expiry > 0 && to_record.accreditation_expiry < current_time {
-        return Err(RWAError::KYCExpired);
+
+    // 6. The recipient is accredited
+    if restrictions.require_accreditation && !is_accredited(&to_record) {
+        return Err(RWAError::AccreditationRequired);
     }
-    
-    // 7. PRIORITY 2: Accredited Investor Check (Reg D compliance)
-    if restrictions.require_accreditation {
-        match to_record.investor_status {
-            InvestorStatus::Accredited | InvestorStatus::Institutional | InvestorStatus::Qualified => {},
-            _ => {
-                events::emit_compliance_violation(env, to.clone(), soroban_sdk::symbol_short!("NOT_ACCR"));
-                return Err(RWAError::AccreditationRequired);
-            }
-        }
-    }
-    
-    // 8. Check jurisdiction restrictions
-    if !is_jurisdiction_allowed(env, &to_record, &restrictions) {
-        events::emit_compliance_violation(env, to.clone(), soroban_sdk::symbol_short!("BAD_JURIS"));
+
+    // 7. The recipient's jurisdiction is on the list
+    if !is_jurisdiction_allowed(&to_record, &restrictions) {
         return Err(RWAError::JurisdictionRestricted);
     }
-    
-    // 9. PRIORITY 3: Holding Period Check
-    let holding_period = get_holding_period(env, from);
-    if holding_period < restrictions.min_holding_period {
+
+    // 8. The sender has held for the minimum period
+    if get_holding_period(env, from) < restrictions.min_holding_period {
         return Err(RWAError::HoldingPeriodNotMet);
     }
-    
-    // 10. Ownership Limit Check (10% max)
-    let total_supply = get_total_supply(env);
-    let to_balance = storage::get_balance(env, to);
-    let new_balance = to_balance + amount;
-    let ownership_percent = (new_balance * 10000) / total_supply; // Basis points
-    
-    if ownership_percent > restrictions.max_ownership_percent {
-        events::emit_compliance_violation(env, to.clone(), soroban_sdk::symbol_short!("OWN_LIMIT"));
+
+    // 9. The recipient stays within the ownership limit. Compared as products, so
+    //    a fraction over the limit is not rounded away.
+    let new_balance = storage::get_balance(env, to) + amount;
+    if new_balance * 10_000 > restrictions.max_ownership_percent * storage::get_total_supply(env) {
         return Err(RWAError::OwnershipLimitExceeded);
     }
-    
-    // 11. Daily Transfer Limit Check ($100k)
-    let daily_used = get_daily_transfer_amount(env, from);
-    if daily_used + amount > restrictions.daily_transfer_limit {
-        events::emit_compliance_violation(env, from.clone(), soroban_sdk::symbol_short!("DAY_LIMIT"));
+
+    // 10. The sender stays within the daily limit
+    if get_daily_transfer_amount(env, from) + amount > restrictions.daily_transfer_limit {
         return Err(RWAError::DailyLimitExceeded);
     }
-    
+
     Ok(())
 }
 
-/// Get compliance record for an address
+fn has_expired(record: &ComplianceRecord, now: u64) -> bool {
+    record.accreditation_expiry > 0 && record.accreditation_expiry < now
+}
+
+fn is_accredited(record: &ComplianceRecord) -> bool {
+    matches!(
+        record.investor_status,
+        InvestorStatus::Accredited | InvestorStatus::Institutional | InvestorStatus::Qualified
+    )
+}
+
+/// An empty list allows every jurisdiction
+fn is_jurisdiction_allowed(record: &ComplianceRecord, restrictions: &TransferRestrictions) -> bool {
+    restrictions.allowed_jurisdictions.is_empty()
+        || record
+            .jurisdictions
+            .iter()
+            .any(|j| restrictions.allowed_jurisdictions.contains(&j))
+}
+
 pub fn get_compliance_record(env: &Env, address: &Address) -> Result<ComplianceRecord, RWAError> {
-    let key = (soroban_sdk::symbol_short!("kyc"), address);
-    env.storage().persistent().get(&key)
+    let key = (symbol_short!("kyc"), address);
+    env.storage()
+        .persistent()
+        .get(&key)
         .ok_or(RWAError::KYCRequired)
 }
 
-/// Set compliance record for an address
 pub fn set_compliance_record(env: &Env, address: &Address, record: &ComplianceRecord) {
-    let key = (soroban_sdk::symbol_short!("kyc"), address);
+    let key = (symbol_short!("kyc"), address);
     env.storage().persistent().set(&key, record);
 }
 
-/// Get global transfer restrictions
+/// Written by the constructor, so always present
 pub fn get_transfer_restrictions(env: &Env) -> TransferRestrictions {
-    env.storage().persistent()
-        .get(&crate::storage::RESTRICTIONS)
-        .unwrap_or_else(|| {
-            // Default conservative restrictions  
-            TransferRestrictions {
-                min_holding_period: 7776000,
-                max_ownership_percent: 1000,
-                allowed_jurisdictions: Vec::new(env),
-                require_accreditation: true,  
-                daily_transfer_limit: 100_000_000000,
-                identity_contract: None, // Use local KYC by default
-            }
-        })
+    env.storage()
+        .persistent()
+        .get(&storage::RESTRICTIONS)
+        .unwrap()
 }
 
-/// Set global transfer restrictions
 pub fn set_transfer_restrictions(env: &Env, restrictions: &TransferRestrictions) {
-    env.storage().persistent().set(&crate::storage::RESTRICTIONS, restrictions);
+    env.storage()
+        .persistent()
+        .set(&storage::RESTRICTIONS, restrictions);
 }
 
-/// Check if trading is globally halted
-pub fn is_trading_halted(env: &Env) -> bool {
-    env.storage().persistent()
-        .get(&crate::storage::TRADING_HALTED)
-        .unwrap_or(false)
-}
-
-/// Get holding period in seconds for an address
+/// Seconds since the address first received tokens
 fn get_holding_period(env: &Env, address: &Address) -> u64 {
-    let first_acquisition = storage::get_first_acquisition(env, address);
-    if first_acquisition == 0 {
-        return 0;
+    match storage::get_first_acquisition(env, address) {
+        0 => 0,
+        first => env.ledger().timestamp().saturating_sub(first),
     }
-    let current_time = env.ledger().timestamp();
-    current_time.saturating_sub(first_acquisition)
 }
 
-/// Get daily transfer amount used by address
+/// Tokens the address has already sent this UTC day
 fn get_daily_transfer_amount(env: &Env, address: &Address) -> i128 {
-    let key = (soroban_sdk::symbol_short!("daily"), address);
-    let current_day = env.ledger().timestamp() / 86400; // Days since epoch
-    
-    let (last_day, amount): (u64, i128) = env.storage().temporary()
-        .get(&key)
-        .unwrap_or((0, 0));
-    
-    if current_day > last_day {
-        0 // Reset if new day
+    let key = (symbol_short!("daily"), address);
+    let today = env.ledger().timestamp() / 86_400;
+    let (day, amount): (u64, i128) = env.storage().temporary().get(&key).unwrap_or((0, 0));
+    if today > day {
+        0
     } else {
         amount
     }
 }
 
-/// Update daily transfer amount for address
 pub fn update_daily_transfer_amount(env: &Env, address: &Address, additional: i128) {
-    let key = (soroban_sdk::symbol_short!("daily"), address);
-    let current_day = env.ledger().timestamp() / 86400;
-    
-    let current_amount = get_daily_transfer_amount(env, address);
-    let new_amount = current_amount + additional;
-    
-    env.storage().temporary().set(&key, &(current_day, new_amount));
-    env.storage().temporary().extend_ttl(&key, 86400, 86400); // 1 day TTL
-}
-
-/// Check if jurisdiction is allowed
-fn is_jurisdiction_allowed(
-    _env: &Env,
-    record: &ComplianceRecord,
-    restrictions: &TransferRestrictions,
-) -> bool {
-    if restrictions.allowed_jurisdictions.is_empty() {
-        return true; // No restrictions
-    }
-    
-    // Check if any of the user's jurisdictions are allowed
-    for user_juris in record.jurisdictions.iter() {
-        for allowed_juris in restrictions.allowed_jurisdictions.iter() {
-            if user_juris == allowed_juris {
-                return true;
-            }
-        }
-    }
-    
-    false
-}
-
-/// Get total supply
-fn get_total_supply(env: &Env) -> i128 {
-    env.storage().persistent()
-        .get(&crate::storage::TOTAL_SUPPLY)
-        .unwrap_or(0)
+    let key = (symbol_short!("daily"), address);
+    let today = env.ledger().timestamp() / 86_400;
+    let total = get_daily_transfer_amount(env, address) + additional;
+    env.storage().temporary().set(&key, &(today, total));
+    // 86,400 ledgers is about five days, so the entry outlives the day it counts.
+    env.storage().temporary().extend_ttl(&key, 86_400, 86_400);
 }

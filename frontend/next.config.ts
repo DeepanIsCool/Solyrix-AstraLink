@@ -2,7 +2,8 @@ import path from "node:path";
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // Ignore TypeScript errors from @anon-aadhaar/core (React 18/TS4 compatibility issue)
+  // @anon-aadhaar/core ships source that does not type check here. `npm run typecheck`
+  // checks everything else, and CI runs it.
   typescript: {
     ignoreBuildErrors: true,
   },
@@ -24,12 +25,13 @@ const nextConfig: NextConfig = {
     }
     return config;
   },
-  async rewrites() {
+  // Pages of the first version that moved
+  async redirects() {
     return [
-      {
-        source: '/artifacts/:path*',
-        destination: 'https://anon-aadhaar-artifacts.s3.eu-central-1.amazonaws.com/v2.0.0/:path*',
-      },
+      { source: '/dashboard/compliance', destination: '/dashboard/identity', permanent: true },
+      { source: '/dashboard/governance', destination: '/dashboard/governors', permanent: true },
+      { source: '/dashboard/admin', destination: '/dashboard/governors', permanent: true },
+      { source: '/dashboard/history', destination: '/#testnet', permanent: true },
     ];
   },
 };

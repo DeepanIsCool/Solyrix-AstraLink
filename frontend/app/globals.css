@@ -1,16 +1,7 @@
+/* The wordmark only. All other text is Besley and Archivo, loaded in layout.tsx. */
 @font-face {
   font-family: 'Barbra';
   src: url('/barbra-font/Barbra-Regular.ttf') format('truetype');
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: 'Barbra';
-  src: url('/barbra-font/Barbra-High.ttf') format('truetype');
-  font-weight: 700;
-  font-style: normal;
   font-display: swap;
 }
 
@@ -19,159 +10,119 @@
 @tailwind utilities;
 
 @layer base {
-  :root {
-    --background: 0 0% 1%;
-    /* obsidian-950 */
-    --foreground: 0 0% 100%;
-
-    --card: 0 0% 4%;
-    /* obsidian-900 */
-    --card-foreground: 0 0% 100%;
-
-    --primary: 48 96% 53%;
-    /* gold-400 */
-    --primary-foreground: 0 0% 0%;
-
-    --secondary: 270 91% 65%;
-    /* purple-500 */
-    --secondary-foreground: 0 0% 100%;
-
-    --muted: 0 0% 12%;
-    --muted-foreground: 0 0% 60%;
-
-    --border: 0 0% 12%;
-    --input: 0 0% 12%;
-    --ring: 48 96% 53%;
+  html {
+    @apply scroll-smooth bg-paper;
+    -webkit-text-size-adjust: 100%;
   }
 
   body {
-    background-color: #030303;
-    color: white;
-    background-image:
-      radial-gradient(circle at 50% 0%, rgba(168, 85, 247, 0.05) 0%, transparent 50%),
-      radial-gradient(circle at 80% 10%, rgba(250, 204, 21, 0.03) 0%, transparent 40%);
+    @apply font-sans text-base text-ink;
+    font-variant-numeric: tabular-nums;
   }
 
   h1,
   h2,
-  h3,
-  h4,
-  h5,
-  h6 {
-    @apply font-heading;
-    letter-spacing: -0.02em;
+  h3 {
+    @apply font-serif font-medium;
+    text-wrap: balance;
+  }
+
+  p,
+  li {
+    text-wrap: pretty;
+  }
+
+  :focus-visible {
+    outline: 3px solid theme('colors.stamp');
+    outline-offset: 3px;
   }
 
   ::selection {
-    background: rgba(250, 204, 21, 0.3);
-    color: #FACC15;
+    background: theme('colors.stamp');
+    color: theme('colors.sheet');
   }
 }
 
-@layer utilities {
-  .glass-card {
-    @apply bg-glass-100 backdrop-blur-xl border border-white/5 shadow-2xl;
+@layer components {
+  .link {
+    @apply underline decoration-control underline-offset-[0.2em];
   }
 
-  .glass-card:hover {
-    @apply border-white/10 bg-glass-200 transition-all duration-300;
+  .link:hover {
+    @apply decoration-2 decoration-ink;
   }
 
-  .text-gradient {
-    @apply bg-clip-text text-transparent bg-gradient-to-r from-white via-neutral-200 to-neutral-400;
+  .sheet {
+    @apply border border-line bg-sheet;
   }
 
-  .text-gradient-gold {
-    @apply bg-clip-text text-transparent bg-gradient-to-r from-gold-400 to-amber-500;
+  /* The engraved edge of a certificate. frame.svg is written by scripts/frame.mjs. */
+  .engraved {
+    @apply bg-sheet;
+    border: 14px solid transparent;
+    border-image: url('/frame.svg') 14 / 14px round;
+    background-clip: padding-box;
+    box-shadow: 0 1px 0 theme('colors.line');
   }
 }
 
-/* Anon Aadhaar Modal Styling */
-.anon-aadhaar-wrapper {
-  position: relative;
-  z-index: 1;
+/* ---- Stamps: the one moving part of the site ---- */
+
+.stamp {
+  display: inline-block;
+  border: 2px solid currentColor;
+  border-radius: 3px;
+  padding: 0 0.5em 0.05em;
+  font-family: var(--font-besley), serif;
+  font-weight: 700;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  white-space: nowrap;
+  transform: rotate(var(--tilt, -2deg));
 }
 
-/* Style the Anon Aadhaar button */
-.anon-aadhaar-wrapper button {
-  background-color: #c89116 !important;
-  color: #000000 !important;
-  border: none !important;
-  padding: 12px 24px !important;
-  border-radius: 8px !important;
-  font-weight: 600 !important;
-  cursor: pointer !important;
-  transition: all 0.2s !important;
+.stamp-large {
+  border-width: 4px;
+  outline: 1.5px solid currentColor;
+  outline-offset: 3px;
+  padding: 0.05em 0.55em 0.12em;
+  font-size: clamp(1.375rem, 1.1rem + 1vw, 1.875rem);
+  line-height: 1.25;
 }
 
-.anon-aadhaar-wrapper button:hover:not([disabled]) {
-  background-color: #eab308 !important;
-  transform: scale(1.02) !important;
+@media (prefers-reduced-motion: no-preference) {
+  .stamp-run {
+    animation: stamp 180ms cubic-bezier(0.2, 0.9, 0.3, 1) backwards;
+    animation-delay: calc(var(--order) * 65ms);
+  }
+
+  .stamp-large.stamp-run {
+    animation: stamp-large 300ms cubic-bezier(0.15, 0.9, 0.25, 1) backwards;
+    animation-delay: calc(var(--order) * 65ms + 120ms);
+  }
 }
 
-/* Target Anon Aadhaar's modal overlay when it appears */
-body>div[class*="anon"],
-body>div[style*="position: fixed"] {
-  z-index: 999999 !important;
+@keyframes stamp {
+  from {
+    opacity: 0;
+    transform: rotate(var(--tilt)) scale(1.5);
+  }
 }
 
-/* Style modal backdrop */
-body>div[class*="anon"]>div[style*="position: fixed"],
-body>div[style*="position: fixed"][style*="inset: 0"] {
-  background-color: rgba(0, 0, 0, 0.9) !important;
-  z-index: 999999 !important;
+@keyframes stamp-large {
+  from {
+    opacity: 0;
+    transform: rotate(calc(var(--tilt) - 6deg)) scale(2.1);
+  }
+
+  60% {
+    opacity: 1;
+    transform: rotate(var(--tilt)) scale(0.96);
+  }
 }
 
-/* Style modal content */
-body>div[class*="anon"] div[style*="background"],
-body>div[style*="position: fixed"]>div {
-  background-color: #ffffff !important;
-  border-radius: 16px !important;
-  padding: 32px !important;
-  max-width: 500px !important;
-  margin: auto !important;
-}
-
-/* Modal text */
-body>div[class*="anon"] h1,
-body>div[class*="anon"] h2,
-body>div[class*="anon"] h3,
-body>div[class*="anon"] p,
-body>div[class*="anon"] span,
-body>div[class*="anon"] label {
-  color: #1a1a1a !important;
-}
-
-/* Modal buttons inside the modal */
-body>div[class*="anon"] button {
-  background-color: #c89116 !important;
-  color: #000000 !important;
-  border: none !important;
-  padding: 12px 24px !important;
-  border-radius: 8px !important;
-  font-weight: 600 !important;
-}
-
-body>div[class*="anon"] button:hover:not([disabled]) {
-  background-color: #eab308 !important;
-}
-
-/* File input */
-body>div[class*="anon"] input[type="file"] {
-  background-color: rgba(0, 0, 0, 0.05) !important;
-  border: 1px solid rgba(0, 0, 0, 0.1) !important;
-  border-radius: 8px !important;
-  padding: 12px !important;
-  color: #1a1a1a !important;
-  width: 100% !important;
-}
-
-/* Links */
-body>div[class*="anon"] a {
-  color: #c89116 !important;
-  text-decoration: underline !important;
-}
-
-body>div[class*="anon"] a:hover {
-  color: #eab308 !important;
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
 }

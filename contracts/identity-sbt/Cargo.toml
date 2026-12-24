@@ -6,7 +6,7 @@ description = "Soulbound Token Identity Provider for ZK-KYC"
 edition = "2021"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 soroban-sdk = "=25.3.1"

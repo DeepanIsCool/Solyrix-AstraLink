@@ -1,333 +1,146 @@
-# AstraLink RWA Factory 🏭
+# AstraLink
 
-> **"Shopify for Asset Tokenization"** — A production-grade platform for tokenizing real-world assets on the Stellar network with built-in compliance, identity, and yield streaming.
+A token for a real-world asset that checks who is sending and who is receiving before it moves. A prototype on Stellar testnet: two Soroban contracts in Rust, and a Next.js site where anyone can try the rules on sample identities without a wallet.
 
-[![Stellar](https://img.shields.io/badge/Stellar-Testnet-blue?style=for-the-badge&logo=stellar)](https://stellar.org)
-[![Soroban](https://img.shields.io/badge/Soroban-v25.3.1-green?style=for-the-badge)](https://soroban.stellar.org)
-[![Next.js](https://img.shields.io/badge/Frontend-Next.js-black?style=for-the-badge&logo=next.js)](https://nextjs.org)
+Live: https://astralink.deepansadhukhan.com
+
 [![CI](https://github.com/DeepanIsCool/Solyrix-AstraLink/actions/workflows/ci.yml/badge.svg)](https://github.com/DeepanIsCool/Solyrix-AstraLink/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/License-MIT-purple?style=for-the-badge)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT-purple)](LICENSE)
 
----
+![A sample transfer slip, returned at check 7 of 11](frontend/public/og.png)
 
-## 🚀 Live Demo & Deployed Contracts
+## What is deployed, and what is here
 
-| Contract | Network | Contract ID | Deploy Tx Hash | Explorer |
-|----------|---------|-------------|----------------|----------|
-| **RWA Token** | Testnet | `CBEHEOVOYODO7D62TFMNMI6EVK6NOLH7MLLUHNKWRGDZATP356YSHQL3` | `6480c219464198a120f6b979c607cf89861291a473fa90e2a543d473a560c6a0` | [View](https://stellar.expert/explorer/testnet/contract/CBEHEOVOYODO7D62TFMNMI6EVK6NOLH7MLLUHNKWRGDZATP356YSHQL3) |
-| **Identity SBT** | Testnet | `CD5ZWBKB4H3HV63Z5TVDOMRNBIQNCUWONHXP5AEDUN52MAPXEIRJNJYH` | `5c76936c34d565e175144980e9362c4b14270226034b11fb95f5fb7286fbd740` | [View](https://stellar.expert/explorer/testnet/contract/CD5ZWBKB4H3HV63Z5TVDOMRNBIQNCUWONHXP5AEDUN52MAPXEIRJNJYH) |
+The contracts in this repository are version 2. Testnet still holds the first version:
 
-> Live demo URL: **Deployment-ready**. Run `cd frontend && npx vercel --prod` or connect the repo to Vercel/Netlify, then replace this line with the generated public URL.
+| Contract | Contract ID | Deploy transaction |
+|----------|-------------|--------------------|
+| RWA token | [`CBEHEOVOYODO7D62TFMNMI6EVK6NOLH7MLLUHNKWRGDZATP356YSHQL3`](https://stellar.expert/explorer/testnet/contract/CBEHEOVOYODO7D62TFMNMI6EVK6NOLH7MLLUHNKWRGDZATP356YSHQL3) | `6480c219464198a120f6b979c607cf89861291a473fa90e2a543d473a560c6a0` |
+| Identity SBT | [`CD5ZWBKB4H3HV63Z5TVDOMRNBIQNCUWONHXP5AEDUN52MAPXEIRJNJYH`](https://stellar.expert/explorer/testnet/contract/CD5ZWBKB4H3HV63Z5TVDOMRNBIQNCUWONHXP5AEDUN52MAPXEIRJNJYH) | `5c76936c34d565e175144980e9362c4b14270226034b11fb95f5fb7286fbd740` |
 
-## ✅ Submission Checklist
+| Rule | First version, on testnet | Version 2, in this repository |
+|------|---------------------------|-------------------------------|
+| Two of three governors | One governor could act alone. A second approval only marked the proposal as done | The second approval runs the action. There is no other way to run it |
+| Governors | The same address could fill all three places, and does on testnet | Three different addresses, or the deployment fails |
+| Identity proof | The relayer could not check a proof, and nothing tied a proof to a wallet | A proof names one wallet, and one person gets one wallet |
+| Allowances | A negative amount moved tokens out of an account that had not signed | Amounts are above zero, and an allowance ends at the ledger it was given |
+| Yield | Could be claimed twice by moving tokens after a deposit | Belongs to whoever held the tokens at the deposit |
+| Setting up | Anyone could call `initialize` first on a new deployment | A constructor runs inside the deploy transaction |
 
-- **Public GitHub Repository**: https://github.com/DeepanIsCool/Solyrix-AstraLink
-- **README Documentation**: Complete and includes architecture, setup, deployment, and compliance evidence.
-- **Minimum 8+ Meaningful Commits**: `16` commits on `main` (`git rev-list --count HEAD`).
-- **CI/CD Running**: GitHub Actions workflow + badge in this README (`.github/workflows/ci.yml`) running `cargo test --workspace --locked`, `npm run lint`, and `npm run build`.
-- **Mobile Responsive Proof**:
+Until version 2 is deployed, the site only reads from testnet: it signs nothing, and the relayer answers 503. The steps are in [docs/REDEPLOY.md](docs/REDEPLOY.md).
 
-![Mobile Responsive View](docs/screenshots/mobile-responsive-home.png)
+Stellar testnet is reset from time to time, which removes deployed contracts.
 
-- **Inter-Contract Call Working**:
-    - Runtime path: `RWAToken::transfer` -> `compliance::verify_transfer` -> `IdentityClient::has_sbt`
-    - Verified by tests in `contracts/rwa-token/src/test.rs`:
-        - `test_transfer_uses_identity_contract_when_configured`
-        - `test_transfer_fails_when_identity_sbt_missing`
-        - `test_identity_contract_can_override_local_kyc_flag`
-- **Custom Token Address (deployed)**:
-    - `CBEHEOVOYODO7D62TFMNMI6EVK6NOLH7MLLUHNKWRGDZATP356YSHQL3`
+## The checks on a transfer
 
----
+`transfer` and `transfer_from` run these in order and stop at the first that fails.
 
-## 🌟 Overview
+| | Check | Error |
+|-|-------|-------|
+| 1 | Trading is open | 1001 |
+| 2 | Neither account is frozen | 1002 |
+| 3 | Both have a compliance record | 1003 |
+| 4 | Both hold a token in the identity contract, or a flag on their record if no contract is set | 1011 |
+| 5 | No accreditation has expired | 1009 |
+| 6 | The buyer is accredited | 1004 |
+| 7 | The buyer's jurisdiction is on the list: US, SG, EU | 1008 |
+| 8 | The sender has held long enough (set to 0 in this build) | 1005 |
+| 9 | The buyer stays within 10% of all tokens | 1006 |
+| 10 | The sender stays within 100,000 tokens a day | 1007 |
+| 11 | The sender has the tokens | 3001 |
 
-**AstraLink** solves the $16 trillion illiquid asset problem by providing a turn-key solution for asset managers to tokenize Real Estate, Private Equity, and Commodities. It combines institutional-grade compliance with DeFi composability.
+The home page lets a visitor try 96 combinations of buyer, amount, earlier transfers and trading halt. `cargo test` runs all of them through both contracts and compares the answers with `frontend/lib/walkthrough/cases.json`. The page only looks answers up in that file, so it cannot disagree with the contract.
 
-### 💎 Key Features
-
-#### 🛡️ Compliance & Identity
-- **Decoupled Identity (SBT)**: Integrates with external Soulbound Tokens (like Anon Aadhaar) for checking "Humanity" or Accreditation without storing PII on-chain.
-- **11-Step Compliance Engine**: Automated checks for KYC, AML, Accreditation, and Jurisdiction.
-- **Multi-Jurisdiction**: Pre-configured rules for US (Reg D/S), Singapore (VCC), EU (MiCA), and UAE.
-
-#### 💸 Yield Streaming
-- **Automated Distributions**: Admin can deposit yield (e.g., USDC rent), and the contract calculates proportional shares for all holders.
-- **Lazy Claiming**: Users claim yield in one click; no gas-heavy loops for distribution.
-- **Real-Time Tracking**: Holders see pending yield accumulate in real-time.
-
-#### 🔐 Security & Governance
-- **2-of-3 Multi-Sig**: ALL critical operations (Mint, Burn, Freeze, Config) require approval from 2 out of 3 governors.
-- **Emergency Controls**: Ability to freeze specific accounts or halt trading globally.
-- **Asset Protection**: 90-day holding periods and ownership concentration limits (10% max) to prevent market manipulation.
-
----
-
-## 🏗️ Technical Architecture
-
-### System Architecture
-
-```mermaid
-graph TB
-    subgraph "Frontend Layer"
-        UI[Next.js Frontend]
-        Landing[Landing Page]
-        Dashboard[Dashboard]
-        Transfer[Transfer Page]
-        Governance[Governance Page]
-        Admin[Admin Panel]
-        Compliance[Compliance Page]
-    end
-
-    subgraph "Authentication & Identity"
-        Freighter[Freighter Wallet]
-        AnonAadhaar[Anon Aadhaar ZK Proof]
-        Relayer[Backend Relayer API]
-    end
-
-    subgraph "Stellar Blockchain"
-        subgraph "Smart Contracts"
-            RWAToken[RWA Token Contract]
-            IdentitySBT[Identity SBT Contract]
-        end
-        
-        subgraph "Contract Modules"
-            ComplianceEngine[Compliance Engine]
-            GovernanceModule[2-of-3 Multi-sig]
-            StorageLayer[Storage Layer]
-            EventSystem[Event System]
-        end
-    end
-
-    subgraph "External Services"
-        USDC[USDC Token]
-        StellarNetwork[Stellar Testnet]
-    end
-
-    UI --> Landing
-    UI --> Dashboard
-    Dashboard --> Transfer
-    Dashboard --> Governance
-    Dashboard --> Admin
-    Dashboard --> Compliance
-
-    Transfer --> Freighter
-    Governance --> Freighter
-    Admin --> Freighter
-    Compliance --> AnonAadhaar
-
-    Freighter --> RWAToken
-    AnonAadhaar --> Relayer
-    Relayer --> RWAToken
-
-    RWAToken --> ComplianceEngine
-    RWAToken --> GovernanceModule
-    RWAToken --> StorageLayer
-    RWAToken --> EventSystem
-    RWAToken --> IdentitySBT
-    RWAToken --> USDC
-
-    RWAToken --> StellarNetwork
-    IdentitySBT --> StellarNetwork
-
-    style RWAToken fill:#c89116,stroke:#000,stroke-width:3px,color:#000
-    style IdentitySBT fill:#c89116,stroke:#000,stroke-width:2px,color:#000
-    style UI fill:#a855f7,stroke:#fff,stroke-width:2px,color:#fff
-    style Freighter fill:#4ade80,stroke:#000,stroke-width:2px,color:#000
-    style AnonAadhaar fill:#f87171,stroke:#000,stroke-width:2px,color:#000
-```
-
-### Smart Contract Modules
-
-| Module | Description |
-|--------|-------------|
-| `lib.rs` | Main entry point. Handles token standard (SEP-41) + high-level logic. |
-| `compliance.rs` | The "Policy Engine". Checks KYC, jurisdiction, and limits before any move. |
-| `governance.rs` | Implements the proposal/vote/execute flow for multi-sig. |
-| `types.rs` | Defines data structures (IdentityTrait, TransferRestrictions). |
-| `storage.rs` | Efficient storage patterns (Instance vs Persistent) for gas optimization. |
-
-### Transfer Operation Flow
+## How a wallet gets an identity token
 
 ```mermaid
 sequenceDiagram
-    participant User
-    participant UI as Transfer Page
-    participant Wallet as Freighter Wallet
-    participant Contract as RWA Token Contract
-    participant Compliance as Compliance Module
-    participant Storage as Storage Layer
-    participant Events as Event System
+    participant Person
+    participant Page as Identity page
+    participant Relayer as Relayer (Next.js route)
+    participant SBT as Identity contract
 
-    User->>UI: Enter recipient & amount
-    UI->>UI: Check sender KYC status
-    UI->>UI: Check recipient KYC status
-    UI->>UI: Validate compliance checks
-    UI->>User: Show compliance preview
-    User->>UI: Confirm transfer
-    UI->>Wallet: Request signature
-    Wallet->>User: Prompt for approval
-    User->>Wallet: Approve transaction
-    Wallet->>Contract: Submit transfer(from, to, amount)
-    Contract->>Compliance: verify_transfer()
-    Compliance->>Compliance: Check KYC status
-    Compliance->>Compliance: Check holding period
-    Compliance->>Compliance: Check daily limits
-    Compliance->>Compliance: Check ownership limits
-    Compliance-->>Contract: Compliance OK
-    Contract->>Storage: Update balances
-    Contract->>Storage: Update daily limits
-    Contract->>Events: emit_transfer()
-    Contract-->>Wallet: Transaction success
-    Wallet-->>UI: Transaction hash
-    UI-->>User: Success notification
+    Person->>Page: Connect a wallet, load a test QR code
+    Page->>Page: Make an Anon Aadhaar proof over the wallet's key
+    Page->>Relayer: Proof and wallet address
+    Relayer->>Relayer: Is the proof for this wallet and this app?
+    Relayer->>Relayer: Does the proof verify against the test key?
+    Relayer->>SBT: verify_user(wallet, nullifier)
+    SBT->>SBT: Is this person or this wallet already recorded, or revoked?
+    SBT-->>Page: Recorded, or refused with a reason
 ```
 
-### Governance State Machine
+The nullifier is a number derived from the person's document. It is the same in every proof they make for this app, and does not say who they are.
+
+## How the governors act
 
 ```mermaid
 stateDiagram-v2
-    [*] --> ProposalCreated: Governor creates proposal
-    ProposalCreated --> PendingApproval: Awaiting votes
-    
-    PendingApproval --> FirstApproval: Governor 1 approves
-    FirstApproval --> SecondApproval: Governor 2 approves
-    SecondApproval --> Executed: Auto-execute (2-of-3 threshold met)
-    
-    PendingApproval --> Expired: Expiry ledger reached
-    FirstApproval --> Expired: Expiry ledger reached
-    
-    Executed --> [*]: Action completed
-    Expired --> [*]: Proposal failed
-    
-    note right of PendingApproval
-        Actions: mint, burn,
-        freeze, update_kyc,
-        set_identity_contract
-    end note
-    
-    note right of Executed
-        Requires 2-of-3
-        multi-sig approval
-    end note
+    [*] --> Pending: A governor proposes (first approval)
+    Pending --> Executed: A second governor approves, and the action runs in the same call
+    Pending --> Pending: The action fails, and everything is rolled back
+    Pending --> Expired: The last ledger has passed
+    Executed --> [*]
+    Expired --> [*]
 ```
 
-### Frontend Stack
-- **Framework**: Next.js 15 (App Router), TailwindCSS, Framer Motion
-- **Wallet**: Native integration with **Freighter**
-- **Identity**: Anon Aadhaar ZK-proof verification
-- **Features**:
-  - **Admin Panel**: Issue tokens, freeze accounts, distribute yield
-  - **Investor Dashboard**: View portfolio, check KYC status, claim yield
-  - **Compliance View**: Real-time validation of transfer eligibility
+A proposal can create or destroy tokens, freeze an account, write a compliance record, choose the identity contract or the yield token, and halt or reopen trading. Paying in yield needs only one governor, because it spends that governor's own tokens.
 
----
+## Limits
 
-## 🛠️ Getting Started
+- Not audited.
+- Anon Aadhaar runs in test mode, where test identities are free to make. One wallet per person is only as good as that.
+- A full proof, from QR code to identity token, has not been run since the relayer was rewritten. Its decisions are tested with made-up proofs, and the real verifier has only been seen to refuse.
+- The identity contract trusts the relayer. It cannot check a proof itself, so whoever holds the relayer's key can record any wallet.
+- The person's number comes from the photo in the Aadhaar document. A new photo counts as a new person.
+- A lost wallet cannot be replaced, a revocation cannot be undone, and the three governors cannot be changed.
+- The holding period would count from the first purchase only.
+- The 10% limit applies to the issuer too, so tokens cannot be sent back to it.
+- Creating tokens does not run the transfer checks.
+- Freezing an account stops transfers. The holder can still claim yield.
+- Accreditation and jurisdiction are labels the governors write. Comparing labels is not legal compliance.
 
-### Prerequisites
-- Node.js 18+
-- Rust & Cargo (latest stable)
-- Stellar CLI (`cargo install --locked stellar-cli`)
-- Freighter Wallet Extension
+## What is where
 
-### 1. Clone & Install
+| Path | What it holds |
+|------|---------------|
+| `contracts/rwa-token/src/lib.rs` | The token's functions, modelled on SEP-41. Holders cannot burn, and there is no `burn_from` |
+| `contracts/rwa-token/src/compliance.rs` | Checks 1 to 10 |
+| `contracts/rwa-token/src/governance.rs`, `actions.rs` | Proposals, approvals, and what an approved proposal does |
+| `contracts/rwa-token/src/yields.rs` | Yield deposits and claims |
+| `contracts/rwa-token/src/walkthrough.rs` | Records the walk-through's answers (test only) |
+| `contracts/identity-sbt/src/lib.rs` | One person, one wallet, for good |
+| `frontend/lib/deployment.ts` | Contract IDs, and the switch between the two versions |
+| `frontend/lib/identity/` | Tying a proof to a wallet, the relayer's decisions, the verifying key |
+| `frontend/app/api/verify-aadhaar/route.ts` | The relayer's network and key |
+
+## Run it
+
+The site needs Node.js 24, as in CI, and no settings:
+
 ```bash
 git clone https://github.com/DeepanIsCool/Solyrix-AstraLink.git
-cd Solyrix-AstraLink
-
-# Install Frontend Dependencies
-cd frontend
-npm ci
-
-# Setup Environment
-cp .env.local.example .env.local
-# Add your:
-# - NEXT_PUBLIC_IDENTITY_CONTRACT_ID (Your Identity SBT Contract)
-# - RELAYER_SECRET_KEY (For gasless verification)
+cd Solyrix-AstraLink/frontend
+npm ci --legacy-peer-deps
+npm run dev         # http://localhost:3000
+npm test
+npm run typecheck
 ```
 
-### 2. Build Smart Contract
-```bash
-cd ../contracts/rwa-token
-stellar contract build
-# Output: target/wasm32v1-none/release/astralink_rwa_token.wasm
-```
-
-### 3. Deploy (Testnet)
-```bash
-# Generate Identity
-stellar keys generate alice --network testnet
-
-# Deploy
-stellar contract deploy \
-    --wasm target/wasm32v1-none/release/astralink_rwa_token.wasm \
-  --source alice \
-  --network testnet
-```
-
-### 4. Run Frontend
-```bash
-cd ../frontend
-npm run dev
-# Open http://localhost:3000
-```
-
-### 5. Deploy Frontend
-```bash
-cd frontend
-npx vercel --prod
-```
-After deployment, copy the generated URL into the "Live demo URL" line at the top of this README.
-
----
-
-## ✅ Verification
+The contracts need Rust 1.91 or later:
 
 ```bash
 cargo test --workspace --locked
-cd frontend && npm run lint
-cd frontend && npm run build
 ```
 
-Latest local verification in this workspace:
-- `36` smart contract tests passed.
-- Frontend lint passed.
-- Frontend production build passed.
+If you change a rule on purpose, the recorded answers have to follow:
 
----
+```bash
+UPDATE_CASES=1 cargo test -p astralink-rwa-token walkthrough
+```
 
-## 📱 User Guide
+To deploy your own copy, see [docs/REDEPLOY.md](docs/REDEPLOY.md).
 
-### For Asset Managers (Admins)
-1. **Connect Wallet**: Use the Governor wallet (e.g., Alice).
-2. **Mint Tokens**: Go to `Admin` > `Mint`. Propose a new mint for an investor.
-3. **Distribute Yield**: Go to `Admin` > `Distribute Yield`.
-   - Select currency (e.g., USDC).
-   - Enter amount.
-   - Click "Deposit".
-   - *Yield is instantly allocated to all token holders.*
+## License
 
-### For Investors
-1. **Connect Wallet**: Use your Freighter wallet.
-2. **View Balance**: See your RWA token balance and native XLM.
-3. **Claim Yield**: 
-   - Check the **"Unclaimed Yield"** card.
-   - If > $0, click **"Claim Now"** to withdraw to your wallet.
-4. **Transfer**: Send tokens to other KYC'd investors via the Transfer tab.
-
----
-
-## 🗺️ Roadmap Status
-
-- [x] **Phase 1: Core Foundation** (SEP-41 Token, Multi-Sig) ✅
-- [x] **Phase 2: Compliance Engine** (11-Point automated checks) ✅
-- [x] **Phase 3: Advanced Features** (Yield Streaming, Decoupled Identity) ✅
-- [ ] **Phase 4: Oracle Integration** (Real-time asset valuation)
-- [ ] **Phase 5: Mainnet Launch** (Audits & parameter tuning)
-
----
-
-## 📄 License
-
-MIT © AstraLink Team
+MIT, see [LICENSE](LICENSE).

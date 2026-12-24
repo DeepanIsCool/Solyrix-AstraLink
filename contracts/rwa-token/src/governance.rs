@@ -1,35 +1,49 @@
-//! Multi-signature governance for RWA token
+//! Two of three governors, enforced.
+//!
+//! A proposal holds a typed action. The second distinct approval runs that action
+//! in the same call. If the action fails, the whole call is rolled back, so the
+//! proposal stays pending with one approval.
 
-use soroban_sdk::{Env, Address, Vec, Symbol, Val};
-use crate::{Governors, Proposal, RWAError, events, storage};
+use crate::{actions, events, storage, GovAction, Governors, Proposal, RWAError};
+use soroban_sdk::{Address, Env, Vec};
 
-/// Initialize governance with 3 governors requiring 2 signatures
+const GOVERNOR_COUNT: u32 = 3;
+const REQUIRED_APPROVALS: u32 = 2;
+
+/// Store three different governors
 pub fn initialize_governance(env: &Env, governors: Vec<Address>) -> Result<(), RWAError> {
-    if governors.len() != 3 {
+    if governors.len() != GOVERNOR_COUNT {
         return Err(RWAError::InvalidGovernorCount);
     }
-    
-    let gov_struct = Governors {
-        addresses: governors,
-        required_sigs: 2,
-    };
-    
-    env.storage().persistent().set(&storage::GOVERNORS, &gov_struct);
-    env.storage().persistent().set(&storage::PROPOSAL_COUNT, &0u32);
-    
+    for i in 0..governors.len() {
+        for j in (i + 1)..governors.len() {
+            if governors.get(i) == governors.get(j) {
+                return Err(RWAError::DuplicateGovernor);
+            }
+        }
+    }
+
+    env.storage().persistent().set(
+        &storage::GOVERNORS,
+        &Governors {
+            addresses: governors,
+            required_sigs: REQUIRED_APPROVALS,
+        },
+    );
+    env.storage()
+        .persistent()
+        .set(&storage::PROPOSAL_COUNT, &0u32);
     Ok(())
 }
 
-/// Check if address is a governor
-pub fn is_governor(env: &Env, address: &Address) -> bool {
-    let governors: Governors = env.storage().persistent()
-        .get(&storage::GOVERNORS)
-        .unwrap();
-    
-    governors.addresses.iter().any(|gov| gov == address.clone())
+pub fn get_governors(env: &Env) -> Governors {
+    env.storage().persistent().get(&storage::GOVERNORS).unwrap()
 }
 
-/// Require caller to be a governor
+pub fn is_governor(env: &Env, address: &Address) -> bool {
+    get_governors(env).addresses.contains(address)
+}
+
 pub fn require_governor(env: &Env, caller: &Address) -> Result<(), RWAError> {
     if !is_governor(env, caller) {
         return Err(RWAError::NotGovernor);
@@ -37,110 +51,70 @@ pub fn require_governor(env: &Env, caller: &Address) -> Result<(), RWAError> {
     Ok(())
 }
 
-/// Create a new governance proposal
+pub fn proposal_count(env: &Env) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&storage::PROPOSAL_COUNT)
+        .unwrap_or(0)
+}
+
+/// Create a proposal. Proposing counts as the first approval.
 pub fn create_proposal(
     env: &Env,
     proposer: &Address,
-    action: Symbol,
-    parameters: Vec<Val>,
+    action: GovAction,
     expiry_ledgers: u32,
 ) -> Result<u32, RWAError> {
     require_governor(env, proposer)?;
-    
-    // Get and increment proposal count
-    let proposal_id: u32 = env.storage().persistent()
-        .get(&storage::PROPOSAL_COUNT)
-        .unwrap_or(0);
-    
-    let new_count = proposal_id + 1;
-    env.storage().persistent().set(&storage::PROPOSAL_COUNT, &new_count);
-    
-    // Create proposal with proposer as first approval
+
+    let id = proposal_count(env);
+    env.storage()
+        .persistent()
+        .set(&storage::PROPOSAL_COUNT, &(id + 1));
+
     let mut approvals = Vec::new(env);
     approvals.push_back(proposer.clone());
-    
     let proposal = Proposal {
-        id: proposal_id,
+        id,
         proposer: proposer.clone(),
         action: action.clone(),
-        parameters,
         approvals,
-        expiry: (env.ledger().sequence() as u64) + (expiry_ledgers as u64),
+        expiry: u64::from(env.ledger().sequence()) + u64::from(expiry_ledgers),
         executed: false,
     };
-    
-    // Store proposal
-    let key = (soroban_sdk::symbol_short!("prop"), proposal_id);
-    env.storage().persistent().set(&key, &proposal);
-    
-    events::emit_proposal_created(env, proposal_id, proposer.clone(), action);
-    
-    Ok(proposal_id)
+    storage::set_proposal(env, &proposal);
+
+    events::emit_proposal_created(env, id, proposer.clone(), action);
+    Ok(id)
 }
 
-/// Approve a proposal
-pub fn approve_proposal(
-    env: &Env,
-    governor: &Address,
-    proposal_id: u32,
-) -> Result<bool, RWAError> {
+/// Approve a proposal. Returns true when this approval ran the action.
+pub fn approve_proposal(env: &Env, governor: &Address, proposal_id: u32) -> Result<bool, RWAError> {
     require_governor(env, governor)?;
-    
-    // Get proposal
-    let key = (soroban_sdk::symbol_short!("prop"), proposal_id);
-    let mut proposal: Proposal = env.storage().persistent()
-        .get(&key)
-        .ok_or(RWAError::ProposalNotFound)?;
-    
-    // Check if already executed
+
+    let mut proposal = storage::get_proposal(env, proposal_id).ok_or(RWAError::ProposalNotFound)?;
     if proposal.executed {
         return Err(RWAError::ProposalAlreadyExecuted);
     }
-    
-    // Check expiry
-    if (env.ledger().sequence() as u64) > proposal.expiry {
+    if u64::from(env.ledger().sequence()) > proposal.expiry {
         return Err(RWAError::ProposalExpired);
     }
-    
-    // Check if already approved by this governor
-    if proposal.approvals.iter().any(|addr| addr == governor.clone()) {
+    if proposal.approvals.contains(governor) {
         return Err(RWAError::AlreadyApproved);
     }
-    
-    // Add approval
+
     proposal.approvals.push_back(governor.clone());
-    
     events::emit_proposal_approved(env, proposal_id, governor.clone());
-    
-    // Check if threshold met (2 of 3)
-    let governors: Governors = env.storage().persistent()
-        .get(&storage::GOVERNORS)
-        .unwrap();
-    
-    let threshold_met = proposal.approvals.len() as u32 >= governors.required_sigs;
-    
-    if threshold_met {
+
+    let enough = proposal.approvals.len() >= get_governors(env).required_sigs;
+    if enough {
+        // Marked before it runs, so nothing the action calls can run it again.
         proposal.executed = true;
+    }
+    storage::set_proposal(env, &proposal);
+    if enough {
+        actions::run(env, &proposal.action)?;
         events::emit_proposal_executed(env, proposal_id);
     }
-    
-    // Update proposal
-    env.storage().persistent().set(&key, &proposal);
-    
-    Ok(threshold_met)
-}
-
-/// Get proposal by ID
-pub fn get_proposal(env: &Env, proposal_id: u32) -> Result<Proposal, RWAError> {
-    let key = (soroban_sdk::symbol_short!("prop"), proposal_id);
-    env.storage().persistent()
-        .get(&key)
-        .ok_or(RWAError::ProposalNotFound)
-}
-
-/// Require multi-sig approval for action
-pub fn require_multisig_approval(env: &Env, caller: &Address) -> Result<(), RWAError> {
-    // For now, just check if caller is a governor
-    // In full implementation, would check for approved proposal
-    require_governor(env, caller)
+    Ok(enough)
 }
